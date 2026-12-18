@@ -62,6 +62,12 @@ class Asm:
         kind = "rip_label" if isinstance(target, str) else "rip"
         self.fixups.append((at, kind, target))
 
+    def rip_tail(self, target, tail):
+        """RIP-relative disp32 followed by `tail` immediate bytes."""
+        at = len(self.buf)
+        self.buf += b"\x00\x00\x00\x00"
+        self.fixups.append((at, "rip_tail", (target, tail)))
+
     def finish(self, base_rva):
         for at, kind, target in self.fixups:
             if kind == "rel8":
@@ -74,6 +80,10 @@ class Asm:
                 self.buf[at : at + 4] = struct.pack("<i", rel)
             elif kind == "rip":
                 rel = target - (base_rva + at + 4)
+                self.buf[at : at + 4] = struct.pack("<i", rel)
+            elif kind == "rip_tail":
+                target_rva, tail = target
+                rel = target_rva - (base_rva + at + 4 + tail)
                 self.buf[at : at + 4] = struct.pack("<i", rel)
             elif kind == "rip_label":
                 rel = self.labels[target] - (at + 4)
@@ -96,14 +106,13 @@ NOPROXY_OPT = 0x27C1  # CURLOPT_NOPROXY
 BUF_CAP = 96  # ASCII bytes, not counting the state byte
 SETOPT_MOV = b"\x44\x89\xC2\x4D\x89\xC8"  # mov edx, r8d; mov r8, r9
 STUB_SIG = b"\x41\x81\xF8\xC1\x27\x00\x00"  # cmp r8d, CURLOPT_NOPROXY
-OLD_STUB_SIG = b"\x41\x81\xF8\x14\x27\x00\x00"  # previous CURLOPT_PROXY hook
 CURL_PATTERN = b"\x41\xB8\x14\x27\x00\x00\xE8"
 NOPROXY_PATTERN = b"\x41\xB8\xC1\x27\x00\x00\xE8"
 BYPASS_TEXT = b"localhost,127.0.0.1\x00"
 APPLY_SIG = b"\x50\x51\x52\x41\x50\x41\x51\x48\x83\xEC\x20"
 
 
-def build_stub(base_rva, original_rva, buf_rva, apply_rva):
+def build_stub(base_rva, original_rva, buf_rva, apply_rva, needle_rva):
     """On CURLOPT_NOPROXY == "*", jump to apply_rva instead of the wrapper.
 
     The hooked call passes the curl object in rcx, the easy handle in rdx, the
@@ -112,9 +121,11 @@ def build_stub(base_rva, original_rva, buf_rva, apply_rva):
     --proxy-server= value is cached at buf_rva. With no switch, r9 is left
     alone. .text is not writable, so the cache is not in the cave. The actual
     curl_easy_setopt(CURLOPT_PROXY) lives at apply_rva because this cave is full.
+    The UTF-16 switch needle lives at needle_rva (google_i slack), because the
+    malloc_h cave is only 316 bytes.
     """
     a = Asm()
-    # State 0: not scanned. 1: hand the cached URL to apply. Anything else: keep r9.
+    # State 0: not scanned yet. 1: hand the cached URL to apply. Failed scans keep 0.
     a.raw(b"\x41\x81\xF8")
     a.raw(struct.pack("<I", NOPROXY_OPT))
     a.raw(b"\x0F\x85")
@@ -125,14 +136,13 @@ def build_stub(base_rva, original_rva, buf_rva, apply_rva):
     a.raw(b"\x66\x41\x83\x39\x2A")  # cmp word ptr [r9], '*'  (also requires a NUL)
     a.raw(b"\x0F\x85")
     a.u32("pass")
-    a.raw(b"\x48\x8D\x05")  # lea rax, [rip+buf]
-    a.rip(buf_rva)
-    a.raw(b"\x80\x38\x01")  # cmp byte [rax], 1
+    a.raw(b"\x80\x3D")  # cmp byte ptr [rip+buf], 1
+    a.rip_tail(buf_rva, 1)
+    a.raw(b"\x01")
     a.raw(b"\x0F\x84")
     a.u32("use")
-    a.raw(b"\x80\x38\x00")  # cmp byte [rax], 0
-    a.raw(b"\x0F\x85")
-    a.u32("pass")
+    # State stays 0 until a usable switch is cached. Failed scans rescan on the
+    # next call instead of storing a separate failure state (saves 13 bytes).
 
     a.label("build")
     a.raw(b"\x51\x52\x41\x50\x41\x51\x56")  # rcx rdx r8 r9 rsi
@@ -143,7 +153,7 @@ def build_stub(base_rva, original_rva, buf_rva, apply_rva):
     a.raw(b"\x48\x8B\x70\x78")  # buffer
     a.raw(b"\x4C\x8D\x1C\x4E")  # lea r11, [rsi+rcx*2]
     a.raw(b"\x4C\x8D\x15")  # lea r10, [rip+needle]
-    a.rip("needle")
+    a.rip(needle_rva)
 
     a.label("scan")
     a.raw(b"\x48\x8D\x46\x1E")  # 15 wchars
@@ -224,17 +234,14 @@ def build_stub(base_rva, original_rva, buf_rva, apply_rva):
     a.raw(b"\x75")
     a.u8("copy")
     a.raw(b"\x41\xC6\x02\x00")
-    a.raw(b"\x48\x8D\x05")
-    a.rip(buf_rva)
-    a.raw(b"\xC6\x00\x01")  # publish only after the NUL is in place
+    a.raw(b"\xC6\x05")  # mov byte ptr [rip+buf], 1
+    a.rip_tail(buf_rva, 1)
+    a.raw(b"\x01")
     a.raw(b"\x5E\x41\x59\x41\x58\x5A\x59")
     a.raw(b"\xE9")
     a.u32("use")
 
     a.label("fallback")
-    a.raw(b"\x48\x8D\x05")
-    a.rip(buf_rva)
-    a.raw(b"\xC6\x00\x02")
     a.raw(b"\x5E\x41\x59\x41\x58\x5A\x59")
 
     a.label("pass")
@@ -244,15 +251,12 @@ def build_stub(base_rva, original_rva, buf_rva, apply_rva):
     a.raw(b"\xE9")
     a.rel32_abs(apply_rva)
 
-    a.label("needle")
-    a.raw(NEEDLE.encode("utf-16le"))
     code = a.finish(base_rva)
     if not code.startswith(STUB_SIG):
         raise SystemExit("stub encode failed")
     meta = {
         "pass": a.labels["pass"],
         "use": a.labels["use"],
-        "needle": a.labels["needle"],
     }
     return code, meta
 
@@ -375,37 +379,6 @@ def find_text(pe):
     raise SystemExit(".text not found")
 
 
-def call_sites(data, pe, winhttp_iat):
-    text = find_text(pe)
-    blob = data[text["rawptr"] : text["rawptr"] + text["rawsize"]]
-    sites = []
-    i = 0
-    while i < len(blob) - 7:
-        rva = text["va"] + i
-        if blob[i] == 0xFF and blob[i + 1] == 0x15:
-            disp = struct.unpack_from("<i", blob, i + 2)[0]
-            target = rva + 6 + disp
-            if target == winhttp_iat and blob[i + 6 : i + 8] == b"\x85\xC0":
-                sites.append(text["rawptr"] + i)
-                i += 6
-                continue
-        if blob[i] == 0xE8 and blob[i + 5] == 0x90 and blob[i + 6 : i + 8] == b"\x85\xC0":
-            # The curl hook is also E8; 90; 85 C0 once installed. Leave it alone.
-            if blob[i - 6 : i] == CURL_PATTERN[:6]:
-                i += 6
-                continue
-            disp = struct.unpack_from("<i", blob, i + 1)[0]
-            target = rva + 5 + disp
-            slack_lo = text["va"] + text["rawsize"] - 0x200
-            slack_hi = text["va"] + text["rawsize"]
-            if slack_lo <= target < slack_hi:
-                sites.append(text["rawptr"] + i)
-                i += 6
-                continue
-        i += 1
-    return sites
-
-
 def file_rva(text, file_off):
     return text["va"] + (file_off - text["rawptr"])
 
@@ -508,8 +481,8 @@ def find_setopt(data, pe, wrapper_rva):
     return call_rva + 5 + rel
 
 
-def find_apply_cave(data, pe):
-    """Executable padding in malloc_h. Placement stays put across re-patches."""
+def find_stub_cave(data, pe, text, noproxy_off):
+    """Executable padding in malloc_h for the hook stub (316 bytes available)."""
     sec = next((s for s in pe["sections"] if s["name"] == "malloc_h"), None)
     if sec is None:
         raise SystemExit("malloc_h not found")
@@ -518,195 +491,41 @@ def find_apply_cave(data, pe):
     nxt = min(s["va"] for s in pe["sections"] if s["va"] > sec["va"])
     if sec["va"] + sec["rawsize"] > nxt:
         raise SystemExit("malloc_h raw size overlaps the next section")
+    call_rva = file_rva(text, noproxy_off)
+    disp = struct.unpack_from("<i", data, noproxy_off + 1)[0]
+    target = call_rva + 5 + disp
+    if sec["va"] <= target < sec["va"] + sec["rawsize"]:
+        off = sec["rawptr"] + (target - sec["va"])
+        if bytes(data[off : off + len(STUB_SIG)]) == STUB_SIG:
+            return target, off, sec
+    start = sec["va"] + sec["vsize"]
+    off = sec["rawptr"] + (start - sec["va"])
+    end = sec["rawptr"] + sec["rawsize"]
+    if end - off < 316 or any(b != 0xCC for b in data[off:end]):
+        raise SystemExit(f"malloc_h slack is unusable ({start:#x})")
+    return start, off, sec
+
+
+def find_apply_cave(data, pe):
+    """Executable padding in google_i for apply + UTF-16 needle."""
+    sec = next((s for s in pe["sections"] if s["name"] == "google_i"), None)
+    if sec is None:
+        raise SystemExit("google_i not found")
+    if not (sec["chars"] & 0x20000000):
+        raise SystemExit("google_i is not executable")
+    nxt = min(s["va"] for s in pe["sections"] if s["va"] > sec["va"])
+    if sec["va"] + sec["rawsize"] > nxt:
+        raise SystemExit("google_i raw size overlaps the next section")
     raw = data[sec["rawptr"] : sec["rawptr"] + sec["rawsize"]]
     at = raw.find(APPLY_SIG)
     if at >= 0:
         return sec["va"] + at, sec["rawptr"] + at, sec
-    end = len(raw)
-    start = end
-    while start > 0 and raw[start - 1] == 0xCC:
-        start -= 1
-    if end - start < 80:
-        raise SystemExit(f"malloc_h slack is only {end - start} bytes")
-    return sec["va"] + start, sec["rawptr"] + start, sec
-
-
-def find_cave(data, text, curl_off, noproxy_off, win_sites):
-    raw_end = text["rawptr"] + text["rawsize"]
-    slack_lo = text["va"] + text["rawsize"] - 0x200
-
-    def in_slack(rva):
-        return slack_lo <= rva < text["va"] + text["rawsize"]
-
-    def from_call(call_off):
-        if data[call_off] != 0xE8:
-            return None
-        call_rva = file_rva(text, call_off)
-        disp = struct.unpack_from("<i", data, call_off + 1)[0]
-        target = call_rva + 5 + disp
-        if not in_slack(target):
-            return None
-        off = text["rawptr"] + (target - text["va"])
-        sig = bytes(data[off : off + 7])
-        if sig in (STUB_SIG, OLD_STUB_SIG):
-            return target, off, "existing-hook"
-        return None
-
-    hit = from_call(noproxy_off) or from_call(curl_off)
-    if hit:
-        return hit
-
-    for site in win_sites:
-        if data[site] != 0xE8:
-            continue
-        site_rva = file_rva(text, site)
-        rel = struct.unpack_from("<i", data, site + 1)[0]
-        cave = site_rva + 5 + rel
-        if in_slack(cave):
-            return cave, text["rawptr"] + (cave - text["va"]), "winhttp-cave"
-
-    off = raw_end
-    while off > text["rawptr"] and data[off - 1] == 0xCC:
-        off -= 1
-    if raw_end - off < 200:
-        raise SystemExit(f".text tail has only {raw_end - off} 0xCC bytes")
-    rva = file_rva(text, off)
-    if not in_slack(rva):
-        raise SystemExit(f"padding cave {rva:#x} is not in the .text tail")
-    return rva, off, "cc-tail"
-
-
-def recover_original(data, pe, text, cave_rva, cave_off, curl_off):
-    """The unhooked call target, or the jmp inside a stub we already wrote."""
-    call_rva = file_rva(text, curl_off)
-    disp = struct.unpack_from("<i", data, curl_off + 1)[0]
-    target = call_rva + 5 + disp
-    if target != cave_rva:
-        assert_setopt_wrapper(data, pe, target)
-        return target
-    window = data[cave_off : cave_off + (text["rawsize"] - (cave_rva - text["va"]))]
-    found = []
-    for i in range(len(window) - 5):
-        if window[i] != 0xE9:
-            continue
-        rel = struct.unpack_from("<i", window, i + 1)[0]
-        dest = cave_rva + i + 5 + rel
-        off = rva_to_off(pe, dest)
-        if off is None:
-            continue
-        if SETOPT_MOV in data[off : off + 0x80]:
-            found.append(dest)
-    found = sorted(set(found))
-    if len(found) != 1:
-        raise SystemExit(f"could not recover the setopt wrapper from the stub ({found})")
-    return found[0]
-
-
-def patch_node(path, dry):
-    data = bytearray(Path(path).read_bytes())
-    original_len = len(data)
-    pe = parse_pe(data)
-    imports = find_imports(data, pe)
-    winhttp = imports.get(("winhttp.dll", "WinHttpGetIEProxyConfigForCurrentUser"))
-    if winhttp is None:
-        raise SystemExit(f"missing WinHttpGetIEProxyConfigForCurrentUser in {path}")
-    sites = call_sites(data, pe, winhttp)
-    if len(sites) != 3:
-        raise SystemExit(f"expected 3 WinHTTP proxy sites, found {len(sites)} in {path}")
-    text = find_text(pe)
-    curl_off = find_curl_call(data, text)
-    noproxy_off = find_star_noproxy(data, pe, text)
-    cave_rva, cave_off, how = find_cave(data, text, curl_off, noproxy_off, sites)
-    original = recover_original(data, pe, text, cave_rva, cave_off, curl_off)
-    setopt_rva = find_setopt(data, pe, original)
-    buf_rva = writable_cache(pe)
-    bypass_rva = find_bypass(data, pe)
-    apply_rva, apply_off, malloc = find_apply_cave(data, pe)
-    stub, meta = build_stub(cave_rva, original, buf_rva, apply_rva)
-    pass_rva = cave_rva + meta["pass"]
-    apply, apply_meta = build_apply(apply_rva, pass_rva, buf_rva, setopt_rva, bypass_rva)
-    raw_end = text["rawptr"] + text["rawsize"]
-    end_off = cave_off + len(stub)
-    if end_off > raw_end:
-        raise SystemExit(
-            f"stub is {len(stub)} bytes, .text tail only has {raw_end - cave_off}"
-        )
-    malloc_end = malloc["rawptr"] + malloc["rawsize"]
-    if apply_off + len(apply) > malloc_end:
-        raise SystemExit(
-            f"apply is {len(apply)} bytes, malloc_h slack only has {malloc_end - apply_off}"
-        )
-    assert_no_function(data, pe, apply_rva, apply_rva + len(apply))
-    # Map the tails. Windows maps min(VirtualSize, SizeOfRawData).
-    new_vsize = text["rawsize"]
-    malloc_vsize = malloc["rawsize"]
-    prefix_before = bytes(data[text["rawptr"] : cave_off])
-    print(
-        f"node {path}\n"
-        f"  setopt wrapper {original:#x} curl_easy_setopt {setopt_rva:#x} ({how})\n"
-        f"  noproxy \"*\" call file {noproxy_off:#x}\n"
-        f"  winhttp sites {[hex(s) for s in sites]} restored to the IAT\n"
-        f"  cave file {cave_off:#x} rva {cave_rva:#x} stub {len(stub)} bytes\n"
-        f"  apply file {apply_off:#x} rva {apply_rva:#x} {len(apply)} bytes\n"
-        f"  bypass rva {bypass_rva:#x}\n"
-        f"  cache rva {buf_rva:#x} (writable .data padding)\n"
-        f"  .text VirtualSize {text['vsize']:#x} -> {new_vsize:#x}\n"
-        f"  malloc_h VirtualSize {malloc['vsize']:#x} -> {malloc_vsize:#x}"
-    )
-    verify_stub(stub, cave_rva, original, buf_rva, apply_rva, meta)
-    verify_apply(apply, apply_rva, pass_rva, buf_rva, setopt_rva, bypass_rva)
-    info = {
-        "cave_rva": cave_rva,
-        "pass": meta["pass"],
-        "buf_rva": buf_rva,
-        "setopt_rva": setopt_rva,
-        "apply_rva": apply_rva,
-    }
-    if dry:
-        return info
-    for site in sites:
-        site_rva = file_rva(text, site)
-        disp = winhttp - (site_rva + 6)
-        data[site : site + 6] = b"\xFF\x15" + struct.pack("<i", disp)
-        if data[site + 6 : site + 8] != b"\x85\xC0":
-            raise SystemExit(f"WinHTTP site {site:#x} is not followed by test eax, eax")
-    data[cave_off:end_off] = stub
-    for i in range(end_off, raw_end):
-        data[i] = 0xCC
-    data[apply_off : apply_off + len(apply)] = apply
-    for i in range(apply_off + len(apply), malloc_end):
-        data[i] = 0xCC
-    allowed = [(site, site + 6) for site in sites]
-    allowed.append((curl_off, curl_off + 5))
-    allowed.append((noproxy_off, noproxy_off + 5))
-    prefix = data[text["rawptr"] : cave_off]
-    stray = [
-        text["rawptr"] + n
-        for n, (old, new) in enumerate(zip(prefix_before, prefix))
-        if old != new and not any(start <= text["rawptr"] + n < stop for start, stop in allowed)
-    ]
-    if stray:
-        raise SystemExit(f"patch touched unexpected bytes {list(map(hex, stray[:8]))}")
-    struct.pack_into("<I", data, text["header_off"] + 8, new_vsize)
-    struct.pack_into("<I", data, malloc["header_off"] + 8, malloc_vsize)
-    # Leave the old CURLOPT_PROXY call on the real wrapper. The no-proxy path
-    # never reaches it; pointing it at this stub would see r8d != NOPROXY.
-    curl_rva = file_rva(text, curl_off)
-    data[curl_off : curl_off + 5] = b"\xE8" + struct.pack("<i", original - (curl_rva + 5))
-    noproxy_rva = file_rva(text, noproxy_off)
-    data[noproxy_off : noproxy_off + 5] = b"\xE8" + struct.pack(
-        "<i", cave_rva - (noproxy_rva + 5)
-    )
-    if find_curl_call(data, text) != curl_off:
-        raise SystemExit("stub introduced a second CURLOPT_PROXY pattern")
-    if find_star_noproxy(data, pe, text) != noproxy_off:
-        raise SystemExit("stub hid the CURLOPT_NOPROXY call")
-    if len(data) != original_len:
-        raise SystemExit("node size changed")
-    Path(path).write_bytes(data)
-    fix_checksum(path)
-    print("  wrote node and updated PE checksum")
-    return info
+    start = (sec["va"] + sec["vsize"] + 15) & ~15
+    off = sec["rawptr"] + (start - sec["va"])
+    end = sec["rawptr"] + sec["rawsize"]
+    if end - off < 120 or any(b != 0xCC for b in data[off:end]):
+        raise SystemExit(f"google_i slack is unusable ({start:#x})")
+    return start, off, sec
 
 
 def assert_no_function(data, pe, start, end):
@@ -720,28 +539,126 @@ def assert_no_function(data, pe, start, end):
             )
 
 
-def verify_stub(stub, base_rva, original_rva, buf_rva, apply_rva, meta):
+def patch_node(path, dry):
+    data = bytearray(Path(path).read_bytes())
+    original_len = len(data)
+    pe = parse_pe(data)
+    imports = find_imports(data, pe)
+    winhttp = imports.get(("winhttp.dll", "WinHttpGetIEProxyConfigForCurrentUser"))
+    if winhttp is None:
+        raise SystemExit(f"missing WinHttpGetIEProxyConfigForCurrentUser in {path}")
+    text = find_text(pe)
+    curl_off = find_curl_call(data, text)
+    noproxy_off = find_star_noproxy(data, pe, text)
+    curl_rva = file_rva(text, curl_off)
+    original = curl_rva + 5 + struct.unpack_from("<i", data, curl_off + 1)[0]
+    assert_setopt_wrapper(data, pe, original)
+    setopt_rva = find_setopt(data, pe, original)
+    buf_rva = writable_cache(pe)
+    bypass_rva = find_bypass(data, pe)
+    stub_rva, stub_off, malloc = find_stub_cave(data, pe, text, noproxy_off)
+    apply_rva, apply_off, gi = find_apply_cave(data, pe)
+    _probe, meta = build_stub(stub_rva, original, buf_rva, 0, 0)
+    pass_rva = stub_rva + meta["pass"]
+    apply, apply_meta = build_apply(apply_rva, pass_rva, buf_rva, setopt_rva, bypass_rva)
+    needle_rva = (apply_rva + len(apply) + 1) & ~1
+    needle = NEEDLE.encode("utf-16le")
+    stub, meta = build_stub(stub_rva, original, buf_rva, apply_rva, needle_rva)
+    if len(stub) != len(_probe):
+        raise SystemExit("stub layout changed between builds")
+    stub_end = stub_off + len(stub)
+    malloc_end = malloc["rawptr"] + malloc["rawsize"]
+    if stub_end > malloc_end:
+        raise SystemExit(
+            f"stub is {len(stub)} bytes, malloc_h slack only has {malloc_end - stub_off}"
+        )
+    needle_off = gi["rawptr"] + (needle_rva - gi["va"])
+    needle_end = needle_off + len(needle)
+    gi_end = gi["rawptr"] + gi["rawsize"]
+    if needle_off < apply_off + len(apply) or needle_end > gi_end:
+        raise SystemExit(
+            f"apply {len(apply)} + needle {len(needle)} do not fit google_i slack"
+        )
+    assert_no_function(data, pe, stub_rva, stub_rva + len(stub))
+    assert_no_function(data, pe, apply_rva, needle_rva + len(needle))
+    prefix_before = bytes(data[text["rawptr"] : text["rawptr"] + text["rawsize"]])
+    print(
+        f"node {path}\n"
+        f"  setopt wrapper {original:#x} curl_easy_setopt {setopt_rva:#x}\n"
+        f"  noproxy \"*\" call file {noproxy_off:#x}\n"
+        f"  stub file {stub_off:#x} rva {stub_rva:#x} {len(stub)} bytes (malloc_h)\n"
+        f"  apply file {apply_off:#x} rva {apply_rva:#x} {len(apply)} bytes (google_i)\n"
+        f"  needle rva {needle_rva:#x} {len(needle)} bytes (google_i)\n"
+        f"  bypass rva {bypass_rva:#x}\n"
+        f"  cache rva {buf_rva:#x} (writable .data padding)\n"
+        f"  malloc_h VirtualSize {malloc['vsize']:#x} -> {malloc['rawsize']:#x}\n"
+        f"  google_i VirtualSize {gi['vsize']:#x} -> {gi['rawsize']:#x}"
+    )
+    verify_stub(stub, stub_rva, original, buf_rva, apply_rva, needle_rva, meta)
+    verify_apply(apply, apply_rva, pass_rva, buf_rva, setopt_rva, bypass_rva)
+    info = {
+        "cave_rva": stub_rva,
+        "pass": meta["pass"],
+        "buf_rva": buf_rva,
+        "setopt_rva": setopt_rva,
+        "apply_rva": apply_rva,
+    }
+    if dry:
+        return info
+    # Leave the CURLOPT_PROXY call on the real wrapper. The no-proxy path
+    # never reaches it; pointing it at this stub would see r8d != NOPROXY.
+    noproxy_rva = file_rva(text, noproxy_off)
+    data[noproxy_off : noproxy_off + 5] = b"\xE8" + struct.pack(
+        "<i", stub_rva - (noproxy_rva + 5)
+    )
+    data[stub_off:stub_end] = stub
+    for i in range(stub_end, malloc_end):
+        data[i] = 0xCC
+    data[apply_off : apply_off + len(apply)] = apply
+    data[needle_off:needle_end] = needle
+    for i in range(needle_end, gi_end):
+        data[i] = 0xCC
+    allowed = [(noproxy_off, noproxy_off + 5)]
+    prefix = bytes(data[text["rawptr"] : text["rawptr"] + text["rawsize"]])
+    stray = [
+        text["rawptr"] + n
+        for n, (old, new) in enumerate(zip(prefix_before, prefix))
+        if old != new and not any(start <= text["rawptr"] + n < stop for start, stop in allowed)
+    ]
+    if stray:
+        raise SystemExit(f"patch touched unexpected bytes {list(map(hex, stray[:8]))}")
+    struct.pack_into("<I", data, malloc["header_off"] + 8, malloc["rawsize"])
+    struct.pack_into("<I", data, gi["header_off"] + 8, gi["rawsize"])
+    if find_curl_call(data, text) != curl_off:
+        raise SystemExit("stub introduced a second CURLOPT_PROXY pattern")
+    if find_star_noproxy(data, pe, text) != noproxy_off:
+        raise SystemExit("stub hid the CURLOPT_NOPROXY call")
+    if len(data) != original_len:
+        raise SystemExit("node size changed")
+    Path(path).write_bytes(data)
+    fix_checksum(path)
+    print("  wrote node and updated PE checksum")
+    return info
+
+
+def verify_stub(stub, base_rva, original_rva, buf_rva, apply_rva, needle_rva, meta):
     from capstone import CS_ARCH_X86, CS_MODE_64, Cs
     from capstone.x86 import X86_OP_IMM, X86_OP_MEM, X86_REG_RIP
 
-    needle = NEEDLE.encode("utf-16le")
-    if meta["needle"] != len(stub) - len(needle) or not stub.endswith(needle):
-        raise SystemExit("proxy switch string is not at the end of the stub")
     if stub[meta["pass"]] != 0xE9:
         raise SystemExit("pass path is not a jmp")
-    code = stub[: meta["needle"]]
     md = Cs(CS_ARCH_X86, CS_MODE_64)
     md.detail = True
-    insns = list(md.disasm(code, base_rva))
+    insns = list(md.disasm(stub, base_rva))
     listing = "\n".join(f"{i.address:#x} {i.mnemonic} {i.op_str}" for i in insns)
     if not insns or insns[0].mnemonic != "cmp":
         raise SystemExit("stub did not disassemble\n" + listing)
     if "int3" in listing:
         raise SystemExit("stub contains int3\n" + listing)
     covered = insns[-1].address + insns[-1].size - base_rva
-    if covered != len(code):
-        raise SystemExit(f"disassembly covered {covered} of {len(code)} code bytes\n" + listing)
-    allowed = {buf_rva, buf_rva + 1, base_rva + meta["needle"]}
+    if covered != len(stub):
+        raise SystemExit(f"disassembly covered {covered} of {len(stub)} code bytes\n" + listing)
+    allowed = {buf_rva, buf_rva + 1, needle_rva}
     rip_hits = set()
     jump_out = []
     for insn in insns:
@@ -752,7 +669,7 @@ def verify_stub(stub, base_rva, original_rva, buf_rva, apply_rva, meta):
                 if dest not in allowed:
                     raise SystemExit(f"rip target {dest:#x} is outside the stub\n" + listing)
             if op.type == X86_OP_IMM and insn.mnemonic.startswith("j"):
-                if not (base_rva <= op.imm < base_rva + len(code)):
+                if not (base_rva <= op.imm < base_rva + len(stub)):
                     jump_out.append(op.imm)
     if rip_hits != allowed:
         raise SystemExit(f"rip refs {sorted(map(hex, rip_hits))} != {sorted(map(hex, allowed))}")

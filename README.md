@@ -9,9 +9,11 @@
 
 脚本不打开 Clash TUN，不打开 Windows 系统代理，不把 `HTTP_PROXY` 写进用户或系统环境变量。也不改快捷方式、开机自启动，以及名字以 `.bak-before-proxy` 结尾的备份。
 
-当前补丁对应 Gemini Desktop 1.27.4。下面的测试环境里，用开始菜单快捷方式打开后，换 token 已返回 HTTP 200。
+当前补丁对应 Gemini Desktop 1.28.1（Electron 45.7.0）。1.28.1 的 `gemini_native.node` 布局有变化：`WinHttpGetIEProxyConfigForCurrentUser` 的调用点只剩 1 处，`.text` 尾部只剩 59 字节 `0xCC`。现在把 302 字节 stub 放进 `malloc_h` 尾部（原 316 字节空闲），把 56 字节 apply 与 30 字节 UTF-16 特征串放进 `google_i` 尾部（原 231 字节空闲）。旧 1.27.4 的布局不再支持。
 
-## 测试环境
+下面的测试环境记录的是 1.27.4；1.28.1 的 `--test` 三种命令行和打补丁幂等性已在 2026-12-18 验证。
+
+## 测试环境（1.27.4）
 
 2026-12-17 实测通过的环境：
 
